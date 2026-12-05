@@ -9,9 +9,9 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-int udp_socket_create(bool nonblocking)
+int udp_socket_create(const bool nonblocking)
 {
-    int sock_fd = socket(AF_INET, SOCK_DGRAM, 0);
+    const int sock_fd = socket(AF_INET, SOCK_DGRAM, 0);
     if (sock_fd < 0)
     {
         perror("socket");
@@ -20,7 +20,7 @@ int udp_socket_create(bool nonblocking)
 
     if (nonblocking)
     {
-        int flags = fcntl(sock_fd, F_GETFL, 0);
+        const int flags = fcntl(sock_fd, F_GETFL, 0);
         if (flags < 0 || fcntl(sock_fd, F_SETFL, flags | O_NONBLOCK) < 0)
         {
             perror("fcntl");
@@ -32,7 +32,7 @@ int udp_socket_create(bool nonblocking)
     return sock_fd;
 }
 
-bool udp_addr_init(struct sockaddr_in* addr, const char* ip_str, uint16_t port)
+bool udp_addr_init(struct sockaddr_in* addr, const char* ip_str, const uint16_t port)
 {
     if (addr == NULL || ip_str == NULL || port == 0)
         return false;
@@ -50,7 +50,7 @@ bool udp_addr_init(struct sockaddr_in* addr, const char* ip_str, uint16_t port)
     return true;
 }
 
-bool udp_socket_bind(int sock_fd, const char* addr_host, uint16_t port, struct sockaddr_in* bound_addr)
+bool udp_socket_bind(const int sock_fd, const char* addr_host, const uint16_t port, struct sockaddr_in* bound_addr)
 {
     struct sockaddr_in local;
     if (!udp_addr_init(&local, addr_host, port))
@@ -75,7 +75,7 @@ bool udp_socket_bind(int sock_fd, const char* addr_host, uint16_t port, struct s
     return true;
 }
 
-ssize_t udp_send_to(int sock_fd, const void* buf, size_t len, const struct sockaddr_in* dest_addr)
+ssize_t udp_send_to(const int sock_fd, const void* buf, const size_t len, const struct sockaddr_in* dest_addr)
 {
     if (buf == NULL || dest_addr == NULL)
     {
@@ -85,7 +85,7 @@ ssize_t udp_send_to(int sock_fd, const void* buf, size_t len, const struct socka
 
     for (;;)
     {
-        ssize_t sent = sendto(sock_fd, buf, len, 0, (const struct sockaddr*)dest_addr, sizeof(*dest_addr));
+        const ssize_t sent = sendto(sock_fd, buf, len, 0, (const struct sockaddr*)dest_addr, sizeof(*dest_addr));
         if (sent < 0)
         {
             if (errno == EINTR)
@@ -101,7 +101,7 @@ ssize_t udp_send_to(int sock_fd, const void* buf, size_t len, const struct socka
     }
 }
 
-ssize_t udp_recv_from(int sock_fd, void* buf, size_t max_len, struct sockaddr_in* src_addr)
+ssize_t udp_recv_from(const int sock_fd, void* buf, const size_t max_len, struct sockaddr_in* src_addr)
 {
     if (buf == NULL || max_len == 0)
     {
@@ -115,7 +115,7 @@ ssize_t udp_recv_from(int sock_fd, void* buf, size_t max_len, struct sockaddr_in
 
     for (;;)
     {
-        ssize_t received = recvfrom(sock_fd, buf, max_len, 0, (struct sockaddr*)&from, &from_len);
+        const ssize_t received = recvfrom(sock_fd, buf, max_len, 0, (struct sockaddr*)&from, &from_len);
         if (received < 0)
         {
             if (errno == EINTR)

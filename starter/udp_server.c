@@ -59,19 +59,18 @@ int main(const int argc, char **argv)
     fflush(stdout);
 
     uint16_t expected_seq = 0;
+    bool has_delivered = false;
+    uint16_t last_delivered_seq = 0;
 
     for (;;)
     {
         uint8_t buffer[BUFFER_SIZE];
         struct sockaddr_in peer;
         const ssize_t length = udp_recv_from(server_fd, buffer, sizeof(buffer), &peer);
-        if (length < 0)
-            continue;
-        if (length == 0)
+        if (length <= 0)
             continue;
 
         struct packet pkt;
-        /* Corrupted or truncated datagram: drop silently and let client retry. */
         if (!deserialize_packet(buffer, (size_t) length, &pkt))
             continue;
 
@@ -86,11 +85,13 @@ int main(const int argc, char **argv)
                 putchar('\n');
 
             fflush(stdout);
-
-            send_ack(server_fd, &peer, pkt.hdr.seq);
+            last_delivered_seq = pkt.hdr.seq;
+            has_delivered = true;
             expected_seq = (uint16_t) (expected_seq + 1);
+            send_ack(server_fd, &peer, last_delivered_seq);
         }
-        else if (pkt.hdr.seq < expected_seq) /* Duplicate of an already-processed packet: do not print again, resend ACK. */
-            send_ack(server_fd, &peer, pkt.hdr.seq);
+        else if (has_delivered && (int16_t) (pkt.hdr.seq - expected_seq) < 0)
+            send_ack(server_fd, &peer, last_delivered_seq);
+
     }
 }

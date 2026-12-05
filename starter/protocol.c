@@ -46,7 +46,7 @@ int64_t get_time_ms(void)
         perror("clock_gettime");
         exit(EXIT_FAILURE);
     }
-    return (int64_t) ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+    return ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
 /*
@@ -76,15 +76,13 @@ size_t serialize_packet(const struct packet *pkt, uint8_t *buf, const size_t max
 
     memcpy(buf + HEADER_SIZE, pkt->payload, pkt->hdr.length);
 
-    /* Compute CRC-32 over [type (1B), seq (2B), length (2B), payload] */
     uint8_t hash_buf[5 + MAX_PAYLOAD_SIZE];
     hash_buf[0] = buf[0];
     memcpy(hash_buf + 1, &net_seq, sizeof(net_seq));
     memcpy(hash_buf + 3, &net_len, sizeof(net_len));
     memcpy(hash_buf + 5, pkt->payload, pkt->hdr.length);
 
-    const uint32_t final_crc = calculate_crc32(hash_buf, 5 + (size_t) pkt->hdr.length);
-    const uint32_t net_crc = htonl(final_crc);
+    const uint32_t net_crc = htonl(calculate_crc32(hash_buf, 5 + (size_t) pkt->hdr.length));
     memcpy(buf + 5, &net_crc, sizeof(net_crc));
 
     return total_len;
@@ -119,8 +117,7 @@ bool deserialize_packet(const uint8_t *buf, const size_t len, struct packet *pkt
     memcpy(hash_buf + 1, buf + 1, 4); /* net_seq (2B) + net_len (2B) */
     memcpy(hash_buf + 5, pkt->payload, pkt->hdr.length);
 
-    const uint32_t computed_crc = calculate_crc32(hash_buf, 5 + (size_t) pkt->hdr.length);
-    if (computed_crc != pkt->hdr.crc32)
+    if (calculate_crc32(hash_buf, 5 + (size_t) pkt->hdr.length) != pkt->hdr.crc32)
         return false;
 
     return true;

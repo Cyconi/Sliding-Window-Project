@@ -10,10 +10,18 @@
 
 #define BUFFER_SIZE 4096
 #define ACK_TIMEOUT_MS 200
+#define MAX_WINDOW_SIZE 256
+
+struct send_slot
+{
+    uint16_t seq;
+    uint16_t len;
+    uint8_t payload[MAX_PAYLOAD_SIZE];
+};
 
 static void usage(const char *program)
 {
-    fprintf(stderr, "Usage: %s <network-ip> <network-port>\n", program);
+    fprintf(stderr, "Usage: %s <network-ip> <network-port> [window-size]\n", program);
 }
 
 static bool send_data_packet(const int client_fd, const struct sockaddr_in *network, const uint16_t seq, const uint8_t *payload, const uint16_t payload_len)
@@ -45,15 +53,45 @@ static bool send_data_packet(const int client_fd, const struct sockaddr_in *netw
     return true;
 }
 
+static void print_acked_line(const uint16_t seq, const uint8_t *payload, const uint16_t len)
+{
+    printf("acked [seq=%u]: ", seq);
+    fwrite(payload, 1, len, stdout);
+    if (len == 0 || payload[len - 1] != '\n')
+        putchar('\n');
+
+    fflush(stdout);
+}
+
 int main(const int argc, char **argv)
 {
-    if (argc != 3)
+    if (argc != 3 && argc != 4)
     {
         usage(argv[0]);
         return EXIT_FAILURE;
     }
 
     const uint16_t port = (uint16_t) strtoul(argv[2], NULL, 10);
+    if (port == 0)
+    {
+        fprintf(stderr, "Invalid port: %s\n", argv[2]);
+        return EXIT_FAILURE;
+    }
+
+    size_t window_size = 1;
+    if (argc == 4)
+    {
+        char *endptr = NULL;
+        errno = 0;
+        const unsigned long parsed = strtoul(argv[3], &endptr, 10);
+        if (errno != 0 || endptr == argv[3] || *endptr != '\0' || parsed == 0 || parsed > MAX_WINDOW_SIZE)
+        {
+            fprintf(stderr, "Invalid window-size (must be 1..%d): %s\n", MAX_WINDOW_SIZE, argv[3]);
+            return EXIT_FAILURE;
+        }
+        window_size = (size_t) parsed;
+    }
+
     struct sockaddr_in network;
     if (!udp_addr_init(&network, argv[1], port))
         return EXIT_FAILURE;
@@ -63,53 +101,52 @@ int main(const int argc, char **argv)
         return EXIT_FAILURE;
 
     setvbuf(stdin, NULL, _IONBF, 0);
-    printf("Stop-and-Wait client ready. Type or paste lines; Ctrl+D exits after pending ACK.\n");
+    printf("Go-Back-N client ready (window=%zu). Type or paste lines; Ctrl+D exits after pending ACKs.\n", window_size);
     fflush(stdout);
 
+    struct send_slot window[MAX_WINDOW_SIZE];
+    memset(window, 0, sizeof(window));
     uint16_t next_seq = 0;
-    bool has_inflight = false;
     bool stdin_eof = false;
-    uint8_t inflight_payload[MAX_PAYLOAD_SIZE];
-    uint16_t inflight_len = 0;
-    int64_t sent_at_ms = 0;
+    bool timer_running = false;
+    int64_t base_sent_at_ms = 0;
 
     char line_buf[BUFFER_SIZE];
     uint8_t rx_buf[BUFFER_SIZE];
 
     for (;;)
     {
-        /* Exit once stdin reaches EOF and there is no unacknowledged packet left. */
-        if (stdin_eof && !has_inflight)
+        const uint16_t base = 0;
+        const uint16_t inflight = (uint16_t)(next_seq - base);
+
+        if (stdin_eof && inflight == 0)
             break;
 
-        /* Retransmit if the current packet's timer has expired. */
-        if (has_inflight)
+        if (inflight > 0 && timer_running && get_time_ms() - base_sent_at_ms >= ACK_TIMEOUT_MS)
         {
-            const int64_t now = get_time_ms();
-            if (now - sent_at_ms >= ACK_TIMEOUT_MS)
+            for (uint16_t i = 0; i < inflight; i++)
             {
-                if (!send_data_packet(client_fd, &network, next_seq, inflight_payload, inflight_len))
+                const struct send_slot *slot = &window[(uint16_t)(base + i) % MAX_WINDOW_SIZE];
+                if (!send_data_packet(client_fd, &network, slot->seq, slot->payload, slot->len))
                 {
                     close(client_fd);
                     return EXIT_FAILURE;
                 }
-                sent_at_ms = get_time_ms();
             }
+            base_sent_at_ms = get_time_ms();
         }
 
         int timeout_ms = -1;
-        if (has_inflight)
+        if (inflight > 0 && timer_running)
         {
-            const int64_t elapsed = get_time_ms() - sent_at_ms;
-            const int64_t remaining = ACK_TIMEOUT_MS - elapsed;
+            const int64_t remaining = ACK_TIMEOUT_MS - (get_time_ms() - base_sent_at_ms);
             timeout_ms = (remaining <= 0) ? 0 : (int) remaining;
         }
 
         struct pollfd watched[2] =
         {
             {
-                /* Only watch stdin when no packet is currently waiting for an ACK. */
-                .fd = (!has_inflight && !stdin_eof) ? STDIN_FILENO : -1,
+                .fd = (!stdin_eof && (uint16_t) (next_seq - base) < window_size) ? STDIN_FILENO : -1,
                 .events = POLLIN,
                 .revents = 0,
             },
@@ -120,18 +157,17 @@ int main(const int argc, char **argv)
             },
         };
 
-        const int ready = poll(watched, 2, timeout_ms);
-        if (ready == -1)
+        if (poll(watched, 2, timeout_ms) == -1)
         {
             if (errno == EINTR)
                 continue;
+
             perror("poll");
             close(client_fd);
             return EXIT_FAILURE;
         }
 
-        /* Read one message when Stop-and-Wait is idle. */
-        if (!has_inflight && !stdin_eof && (watched[0].revents & (POLLIN | POLLHUP)))
+        if (!stdin_eof && ((uint16_t)(next_seq - base)) < window_size && (watched[0].revents & (POLLIN | POLLHUP)))
         {
             if (fgets(line_buf, sizeof(line_buf), stdin) != NULL)
             {
@@ -142,23 +178,29 @@ int main(const int argc, char **argv)
                     len = MAX_PAYLOAD_SIZE;
                 }
 
-                memcpy(inflight_payload, line_buf, len);
-                inflight_len = (uint16_t) len;
+                struct send_slot *slot = &window[next_seq % MAX_WINDOW_SIZE];
+                slot->seq = next_seq;
+                slot->len = (uint16_t) len;
+                memcpy(slot->payload, line_buf, len);
 
-                if (!send_data_packet(client_fd, &network, next_seq, inflight_payload, inflight_len))
+                if (!send_data_packet(client_fd, &network, slot->seq, slot->payload, slot->len))
                 {
                     close(client_fd);
                     return EXIT_FAILURE;
                 }
 
-                has_inflight = true;
-                sent_at_ms = get_time_ms();
+                if (base == next_seq)
+                {
+                    timer_running = true;
+                    base_sent_at_ms = get_time_ms();
+                }
+
+                next_seq = (uint16_t) (next_seq + 1);
             }
             else
                 stdin_eof = true;
         }
 
-        /* Check for incoming ACKs from the server via the proxy. */
         if (watched[1].revents & POLLIN)
         {
             const ssize_t received = udp_recv_from(client_fd, rx_buf, sizeof(rx_buf), NULL);
@@ -171,20 +213,26 @@ int main(const int argc, char **argv)
                 continue;
 
             struct packet pkt;
-            /* Corrupted or malformed packet: ignore and wait for ACK or timeout. */
             if (!deserialize_packet(rx_buf, (size_t) received, &pkt))
                 continue;
 
-            if (pkt.hdr.type == MSG_ACK && has_inflight && pkt.hdr.seq == next_seq)
+            const uint16_t cur_inflight = (uint16_t) (next_seq - base);
+            const uint16_t ack_offset = (uint16_t) (pkt.hdr.seq - base);
+            if (pkt.hdr.type == MSG_ACK && cur_inflight > 0 && ack_offset < cur_inflight)
             {
-                printf("acked [seq=%u]: ", pkt.hdr.seq);
-                fwrite(inflight_payload, 1, inflight_len, stdout);
-                if (inflight_len == 0 || inflight_payload[inflight_len - 1] != '\n')
-                    putchar('\n');
-                fflush(stdout);
+                for (uint16_t i = 0; i <= ack_offset; i++)
+                {
+                    const struct send_slot *slot = &window[(uint16_t)(base + i) % MAX_WINDOW_SIZE];
+                    print_acked_line(slot->seq, slot->payload, slot->len);
+                }
 
-                has_inflight = false;
-                next_seq = (uint16_t) (next_seq + 1);
+                if ((uint16_t)(pkt.hdr.seq + 1) != next_seq)
+                {
+                    timer_running = true;
+                    base_sent_at_ms = get_time_ms();
+                }
+                else
+                    timer_running = false;
             }
         }
     }
